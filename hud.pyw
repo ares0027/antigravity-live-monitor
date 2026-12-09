@@ -2919,7 +2919,7 @@ class MetricsEngine:
             force
             or not self._cached_all_logs
             or dirs_changed
-            or (now_ts - self._last_full_scan_ts) >= 30.0
+            or (now_ts - self._last_full_scan_ts) >= 60.0
         )
 
         if need_full:
@@ -2945,20 +2945,34 @@ class MetricsEngine:
             self._cached_brain_dir_mtimes = dir_mtimes
             self._last_full_scan_ts = now_ts
         else:
-            fast_cut = cutoff_ts - 3600.0
-            updated_head = []
-            tail_start = len(self._cached_all_logs)
+            ann_paths = {os.path.normcase(tlog) for _, _, tlog in self._cached_ann_top}
+            recheck_set = set()
+            seen_norm = set()
+            updated = []
             for idx, (mt, sz, p) in enumerate(self._cached_all_logs):
-                if idx >= 25 and mt < fast_cut:
-                    tail_start = idx
-                    break
-                try:
-                    st = os.stat(p)
-                    updated_head.append((st.st_mtime, st.st_size, p))
-                except OSError:
-                    pass
-            updated_head.sort(key=lambda x: x[0], reverse=True)
-            self._cached_all_logs = updated_head + self._cached_all_logs[tail_start:]
+                np = os.path.normcase(p)
+                if idx < 60 or np in ann_paths:
+                    recheck_set.add(np)
+                    try:
+                        st = os.stat(p)
+                        updated.append((st.st_mtime, st.st_size, p))
+                        seen_norm.add(np)
+                    except OSError:
+                        pass
+                else:
+                    updated.append((mt, sz, p))
+                    seen_norm.add(np)
+            for _, _, tlog in self._cached_ann_top:
+                np = os.path.normcase(tlog)
+                if np not in seen_norm:
+                    try:
+                        st = os.stat(tlog)
+                        updated.append((st.st_mtime, st.st_size, tlog))
+                        seen_norm.add(np)
+                    except OSError:
+                        pass
+            updated.sort(key=lambda x: x[0], reverse=True)
+            self._cached_all_logs = updated
 
         recent_logs = [(mt, sz, p) for mt, sz, p in self._cached_all_logs if mt >= cutoff_ts]
         return self._cached_all_logs, recent_logs
@@ -3025,7 +3039,7 @@ class MetricsEngine:
                 pass
 
             self._spawns_cache[norm_p] = (mt, sz, spawns)
-            if len(self._spawns_cache) > 800:
+            if len(self._spawns_cache) > 5000:
                 oldest_k = next(iter(self._spawns_cache))
                 self._spawns_cache.pop(oldest_k, None)
         return subagent_map
@@ -3034,7 +3048,7 @@ class MetricsEngine:
         norm_p = os.path.normcase(log_path)
         cached = self._slot_file_cache.get(norm_p)
         if cached and cached[0] == mtime and cached[1] == fsize and cached[2] == init_model:
-            return cached[3]
+            return cached[3], cached[4]
 
         bench_tag_models = {
             "BENCH_phase1_flash_low": "Gemini 3.8 Flash (Low)",
@@ -3055,6 +3069,25 @@ class MetricsEngine:
 
         cur_model = init_model
         events = []
+        min_ts = None
+        max_ts = None
+        s_in = 0
+        s_out = 0
+        s_cache = 0
+        s_in_cost = 0.0
+        s_out_cost = 0.0
+        s_cache_cost = 0.0
+        s_g_tok = 0
+        s_g_cost = 0.0
+        s_g_base = 0
+        s_g_leg = 0
+        s_tp_tok = 0
+        s_tp_cost = 0.0
+        s_tp_base = 0
+        s_tp_leg = 0
+        s_leg = 0
+        s_by_model = {}
+
         try:
             with open(log_path, "r", encoding="utf-8", errors="ignore") as fp:
                 for line in fp:
@@ -3094,7 +3127,17 @@ class MetricsEngine:
 
                     if t in ["USER_INPUT", "CODE_ACTION", "RUN_COMMAND", "GENERIC", "TOOL_RESULT"]:
                         lw = int(estimate_tokens(c) * spec["weight"])
-                        events.append((dt_ts, 0, 1 if spec["pool"] == "tp" else 0, lw))
+                        is_tp = 1 if spec["pool"] == "tp" else 0
+                        events.append((dt_ts, 0, is_tp, lw))
+                        if min_ts is None or dt_ts < min_ts:
+                            min_ts = dt_ts
+                        if max_ts is None or dt_ts > max_ts:
+                            max_ts = dt_ts
+                        s_leg += lw
+                        if is_tp:
+                            s_tp_leg += lw
+                        else:
+                            s_g_leg += lw
                     elif t in ["PLANNER_RESPONSE", "MODEL"]:
                         legacy_tok = estimate_tokens(c) + estimate_tokens(str(data.get("thinking", "")))
                         lw = int(legacy_tok * spec["weight"])
@@ -3110,20 +3153,86 @@ class MetricsEngine:
                         step_in_cost = (in_tok / 1_000_000.0) * spec["in"]
                         step_cache_cost = (cache_tok / 1_000_000.0) * spec["cache"]
                         step_out_cost = (out_tok / 1_000_000.0) * spec["out"]
+                        step_total_cost = step_in_cost + step_cache_cost + step_out_cost
                         step_eff_tokens = in_tok + out_tok + int(cache_tok * 0.1)
                         step_base_units = int(step_eff_tokens * spec["weight"])
                         events.append((
                             dt_ts, 1, model_key, in_tok, cache_tok, out_tok, lw,
                             step_base_units, step_in_cost, step_cache_cost, step_out_cost
                         ))
+                        if min_ts is None or dt_ts < min_ts:
+                            min_ts = dt_ts
+                        if max_ts is None or dt_ts > max_ts:
+                            max_ts = dt_ts
+                        s_leg += lw
+                        s_in += in_tok
+                        s_cache += cache_tok
+                        s_out += out_tok
+                        s_in_cost += step_in_cost
+                        s_cache_cost += step_cache_cost
+                        s_out_cost += step_out_cost
+                        if spec["pool"] == "tp":
+                            s_tp_leg += lw
+                            s_tp_tok += (in_tok + out_tok)
+                            s_tp_cost += step_total_cost
+                            s_tp_base += step_base_units
+                        else:
+                            s_g_leg += lw
+                            s_g_tok += (in_tok + out_tok)
+                            s_g_cost += step_total_cost
+                            s_g_base += step_base_units
+
+                        me = s_by_model.get(model_key)
+                        if me is None:
+                            me = {
+                                "name": model_key,
+                                "pool": spec["pool"],
+                                "weight": spec["weight"],
+                                "steps": 0,
+                                "in_tokens": 0,
+                                "cache_tokens": 0,
+                                "out_tokens": 0,
+                                "base_units": 0,
+                                "cost": 0.0,
+                            }
+                            s_by_model[model_key] = me
+                        me["steps"] += 1
+                        me["in_tokens"] += in_tok
+                        me["cache_tokens"] += cache_tok
+                        me["out_tokens"] += out_tok
+                        me["base_units"] += step_base_units
+                        me["cost"] += step_total_cost
         except Exception:
             pass
 
-        self._slot_file_cache[norm_p] = (mtime, fsize, init_model, events)
-        if len(self._slot_file_cache) > 500:
+        summary = None
+        if events:
+            summary = {
+                "min_ts": min_ts,
+                "max_ts": max_ts,
+                "in": s_in,
+                "out": s_out,
+                "cache": s_cache,
+                "in_cost": s_in_cost,
+                "out_cost": s_out_cost,
+                "cache_cost": s_cache_cost,
+                "gemini_tokens": s_g_tok,
+                "gemini_cost": s_g_cost,
+                "gemini_base_units": s_g_base,
+                "gemini_legacy_units": s_g_leg,
+                "tp_tokens": s_tp_tok,
+                "tp_cost": s_tp_cost,
+                "tp_base_units": s_tp_base,
+                "tp_legacy_units": s_tp_leg,
+                "legacy_weighted_units": s_leg,
+                "by_model": s_by_model,
+            }
+
+        self._slot_file_cache[norm_p] = (mtime, fsize, init_model, events, summary)
+        if len(self._slot_file_cache) > 5000:
             oldest_k = next(iter(self._slot_file_cache))
             self._slot_file_cache.pop(oldest_k, None)
-        return events
+        return events, summary
 
     def calculate_slot(self, start_dt, subagent_map=None, all_logs=None):
         start_ts = start_dt.timestamp()
@@ -3189,7 +3298,39 @@ class MetricsEngine:
                 else:
                     init_model = parent_m
 
-            events = self._get_slot_file_events(log_path, mt, sz, init_model)
+            events, summary = self._get_slot_file_events(log_path, mt, sz, init_model)
+            if not summary or summary["max_ts"] < start_ts:
+                continue
+
+            if summary["min_ts"] >= start_ts and summary["max_ts"] < cut_30m_ts:
+                total_in += summary["in"]
+                total_out += summary["out"]
+                total_cache += summary["cache"]
+                total_in_cost += summary["in_cost"]
+                total_out_cost += summary["out_cost"]
+                total_cache_cost += summary["cache_cost"]
+                gemini_tokens += summary["gemini_tokens"]
+                gemini_cost += summary["gemini_cost"]
+                gemini_base_units += summary["gemini_base_units"]
+                gemini_legacy_units += summary["gemini_legacy_units"]
+                tp_tokens += summary["tp_tokens"]
+                tp_cost += summary["tp_cost"]
+                tp_base_units += summary["tp_base_units"]
+                tp_legacy_units += summary["tp_legacy_units"]
+                legacy_weighted_units += summary["legacy_weighted_units"]
+                for mkey, sme in summary["by_model"].items():
+                    m_entry = by_model.get(mkey)
+                    if m_entry is None:
+                        by_model[mkey] = dict(sme)
+                    else:
+                        m_entry["steps"] += sme["steps"]
+                        m_entry["in_tokens"] += sme["in_tokens"]
+                        m_entry["cache_tokens"] += sme["cache_tokens"]
+                        m_entry["out_tokens"] += sme["out_tokens"]
+                        m_entry["base_units"] += sme["base_units"]
+                        m_entry["cost"] += sme["cost"]
+                continue
+
             for ev in events:
                 dt_ts = ev[0]
                 if dt_ts < start_ts:
