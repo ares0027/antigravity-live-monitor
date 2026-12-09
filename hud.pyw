@@ -2485,6 +2485,20 @@ class MetricsEngine:
         }
         self.running = True
         self._conv_parse_cache = {}
+        self._slot_file_cache = {}
+        self._spawns_cache = {}
+        self._ann_cache = {}
+        self._cached_all_logs = []
+        self._cached_brain_dir_mtimes = {}
+        self._last_full_scan_ts = 0.0
+        self._cached_ann_top = []
+        self._cached_ann_dir_mtime = None
+        self._last_ann_scan_ts = 0.0
+        self._last_step_cache_tick_ts = 0.0
+        self._last_metrics_sig = None
+        self._last_full_compute_ts = 0.0
+        self._last_pace_write_ts = 0.0
+        self._last_pace_sig = None
         self._seed_reset_caps_from_samples()
         self._hydrate_from_last_usage()
         self.start_worker()
@@ -2888,11 +2902,90 @@ class MetricsEngine:
         mid = len(caps) // 2
         return caps[mid]
 
+    def _scan_brain_logs(self, cutoff_ts: float, force: bool = False):
+        now_ts = time.time()
+        dir_mtimes = {}
+        dirs_changed = False
+        for b in BRAIN_DIRS:
+            try:
+                mt = os.stat(b).st_mtime
+            except OSError:
+                mt = None
+            dir_mtimes[b] = mt
+            if self._cached_brain_dir_mtimes.get(b) != mt:
+                dirs_changed = True
+
+        need_full = (
+            force
+            or not self._cached_all_logs
+            or dirs_changed
+            or (now_ts - self._last_full_scan_ts) >= 30.0
+        )
+
+        if need_full:
+            all_logs = []
+            for b in BRAIN_DIRS:
+                if dir_mtimes.get(b) is None:
+                    continue
+                try:
+                    with os.scandir(b) as it:
+                        for entry in it:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            p = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                            try:
+                                st = os.stat(p)
+                                all_logs.append((st.st_mtime, st.st_size, p))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            all_logs.sort(key=lambda x: x[0], reverse=True)
+            self._cached_all_logs = all_logs
+            self._cached_brain_dir_mtimes = dir_mtimes
+            self._last_full_scan_ts = now_ts
+        else:
+            fast_cut = cutoff_ts - 3600.0
+            updated_head = []
+            tail_start = len(self._cached_all_logs)
+            for idx, (mt, sz, p) in enumerate(self._cached_all_logs):
+                if idx >= 25 and mt < fast_cut:
+                    tail_start = idx
+                    break
+                try:
+                    st = os.stat(p)
+                    updated_head.append((st.st_mtime, st.st_size, p))
+                except OSError:
+                    pass
+            updated_head.sort(key=lambda x: x[0], reverse=True)
+            self._cached_all_logs = updated_head + self._cached_all_logs[tail_start:]
+
+        recent_logs = [(mt, sz, p) for mt, sz, p in self._cached_all_logs if mt >= cutoff_ts]
+        return self._cached_all_logs, recent_logs
+
     def _build_subagent_map(self, all_logs):
         subagent_map = {}
-        for _, log_path in all_logs:
+        for item in all_logs:
+            if len(item) == 3:
+                mt, sz, log_path = item
+            else:
+                _, log_path = item
+                try:
+                    st = os.stat(log_path)
+                    mt, sz = st.st_mtime, st.st_size
+                except OSError:
+                    continue
+
+            norm_p = os.path.normcase(log_path)
+            cached = self._spawns_cache.get(norm_p)
+            if cached and cached[0] == mt and cached[1] == sz:
+                for cid, sm, pm in cached[2]:
+                    subagent_map[cid] = (sm, pm)
+                continue
+
             cur_model = None
             pending_subagents = []
+            spawns = []
             try:
                 with open(log_path, "r", encoding="utf-8", errors="ignore") as fp:
                     for line in fp:
@@ -2924,32 +3017,135 @@ class MetricsEngine:
                             cids = re.findall(r'"conversationId":\s*"([a-f0-9\-]+)"', c)
                             for idx, cid in enumerate(cids):
                                 sm = pending_subagents[idx] if idx < len(pending_subagents) else "inherit"
-                                subagent_map[cid] = (sm, cur_model or "Gemini 4 Argon (Medium)")
+                                pm = cur_model or "Gemini 4 Argon (Medium)"
+                                spawns.append((cid, sm, pm))
+                                subagent_map[cid] = (sm, pm)
                             pending_subagents = []
             except Exception:
                 pass
+
+            self._spawns_cache[norm_p] = (mt, sz, spawns)
+            if len(self._spawns_cache) > 800:
+                oldest_k = next(iter(self._spawns_cache))
+                self._spawns_cache.pop(oldest_k, None)
         return subagent_map
+
+    def _get_slot_file_events(self, log_path: str, mtime: float, fsize: int, init_model):
+        norm_p = os.path.normcase(log_path)
+        cached = self._slot_file_cache.get(norm_p)
+        if cached and cached[0] == mtime and cached[1] == fsize and cached[2] == init_model:
+            return cached[3]
+
+        bench_tag_models = {
+            "BENCH_phase1_flash_low": "Gemini 3.8 Flash (Low)",
+            "BENCH_phase2_flash_medium": "Gemini 3.8 Flash (Medium)",
+            "BENCH_phase3_flash_high": "Gemini 3.8 Flash (High)",
+            "BENCH_phase4_argon_low": "Gemini 4 Argon (Low)",
+            "BENCH_phase5_argon_medium": "Gemini 4 Argon (Medium)",
+            "BENCH_phase6_argon_medium": "Gemini 4 Argon (Medium)",
+            "BENCH_phase7_argon_high": "Gemini 4 Argon (High)",
+            "BENCH_tp1_gpt_oss_120b": "GPT-OSS 120B (Medium)",
+            "BENCH_tp2_claude_sonnet_55_low": "Claude Sonnet 5.5 (Low)",
+            "BENCH_tp3_claude_sonnet_55_medium": "Claude Sonnet 5.5 (Medium)",
+            "BENCH_tp4_claude_sonnet_55_high": "Claude Sonnet 5.5 (High)",
+            "BENCH_tp5_claude_opus_55_low": "Claude Opus 5.5 (Low)",
+            "BENCH_tp6_claude_opus_55_medium": "Claude Opus 5.5 (Medium)",
+            "BENCH_tp7_claude_opus_55_high": "Claude Opus 5.5 (High)",
+        }
+
+        cur_model = init_model
+        events = []
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as fp:
+                for line in fp:
+                    if not line.strip():
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+
+                    t = data.get("type", "")
+                    c = str(data.get("content", ""))
+                    if t == "USER_INPUT":
+                        if "<USER_SETTINGS_CHANGE>" in c and "Model Selection" in c:
+                            m = re.search(r"Model Selection`?\s+from\s+.*?\s+to\s+([^\n`]+?)\.\s+No need", c)
+                            if m:
+                                cur_model = m.group(1).strip()
+                        elif "BENCH_" in c:
+                            for btag, bmod in bench_tag_models.items():
+                                if btag in c:
+                                    cur_model = bmod
+                                    break
+                    if data.get("modelName"):
+                        cur_model = str(data.get("modelName")).strip()
+                    elif data.get("model"):
+                        cur_model = str(data.get("model")).strip()
+
+                    if "created_at" not in data:
+                        continue
+                    try:
+                        dt_ts = datetime.datetime.fromisoformat(data["created_at"].replace("Z", "+00:00")).timestamp()
+                    except Exception:
+                        continue
+
+                    model_key = cur_model or "Gemini 3.8 Flash (High)"
+                    spec = get_model_spec(model_key)
+
+                    if t in ["USER_INPUT", "CODE_ACTION", "RUN_COMMAND", "GENERIC", "TOOL_RESULT"]:
+                        lw = int(estimate_tokens(c) * spec["weight"])
+                        events.append((dt_ts, 0, 1 if spec["pool"] == "tp" else 0, lw))
+                    elif t in ["PLANNER_RESPONSE", "MODEL"]:
+                        legacy_tok = estimate_tokens(c) + estimate_tokens(str(data.get("thinking", "")))
+                        lw = int(legacy_tok * spec["weight"])
+                        if "input_tokens" in data or "output_tokens" in data:
+                            in_tok = int(data.get("input_tokens", 0) or 0)
+                            cache_tok = int(data.get("cache_read_tokens", 0) or data.get("cached_content_token_count", 0) or 0)
+                            out_tok = int(data.get("output_tokens", 0) or 0)
+                        else:
+                            in_tok = estimate_tokens(c)
+                            cache_tok = 0
+                            out_tok = legacy_tok
+
+                        step_in_cost = (in_tok / 1_000_000.0) * spec["in"]
+                        step_cache_cost = (cache_tok / 1_000_000.0) * spec["cache"]
+                        step_out_cost = (out_tok / 1_000_000.0) * spec["out"]
+                        step_eff_tokens = in_tok + out_tok + int(cache_tok * 0.1)
+                        step_base_units = int(step_eff_tokens * spec["weight"])
+                        events.append((
+                            dt_ts, 1, model_key, in_tok, cache_tok, out_tok, lw,
+                            step_base_units, step_in_cost, step_cache_cost, step_out_cost
+                        ))
+        except Exception:
+            pass
+
+        self._slot_file_cache[norm_p] = (mtime, fsize, init_model, events)
+        if len(self._slot_file_cache) > 500:
+            oldest_k = next(iter(self._slot_file_cache))
+            self._slot_file_cache.pop(oldest_k, None)
+        return events
 
     def calculate_slot(self, start_dt, subagent_map=None, all_logs=None):
         start_ts = start_dt.timestamp()
 
         if all_logs is None:
-            all_logs = []
-            for b in BRAIN_DIRS:
-                if os.path.exists(b):
-                    for f in glob.glob(os.path.join(b, "*", ".system_generated", "logs", "transcript.jsonl")):
-                        try:
-                            mt = os.path.getmtime(f)
-                            if mt >= start_ts:
-                                all_logs.append((mt, f))
-                        except Exception:
-                            pass
-            all_logs.sort(key=lambda x: x[0], reverse=True)
+            _, normalized_logs = self._scan_brain_logs(start_ts)
         else:
-            all_logs = [item for item in all_logs if item[0] >= start_ts]
+            normalized_logs = []
+            for item in all_logs:
+                if len(item) == 3:
+                    mt, sz, p = item
+                else:
+                    mt, p = item
+                    try:
+                        sz = os.path.getsize(p)
+                    except OSError:
+                        sz = 0
+                if mt >= start_ts:
+                    normalized_logs.append((mt, sz, p))
 
         if subagent_map is None:
-            subagent_map = self._build_subagent_map(all_logs)
+            subagent_map = self._build_subagent_map(normalized_logs)
 
         total_in = 0
         total_out = 0
@@ -2973,168 +3169,101 @@ class MetricsEngine:
         tp_legacy_units = 0
         legacy_weighted_units = 0
 
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-        cut_30m = now_utc - datetime.timedelta(minutes=30)
-        cut_15m = now_utc - datetime.timedelta(minutes=15)
+        now_ts = time.time()
+        cut_30m_ts = now_ts - 1800.0
+        cut_15m_ts = now_ts - 900.0
 
         by_model = {}
 
-        bench_tag_models = {
-            "BENCH_phase1_flash_low": "Gemini 3.8 Flash (Low)",
-            "BENCH_phase2_flash_medium": "Gemini 3.8 Flash (Medium)",
-            "BENCH_phase3_flash_high": "Gemini 3.8 Flash (High)",
-            "BENCH_phase4_argon_low": "Gemini 4 Argon (Low)",
-            "BENCH_phase5_argon_medium": "Gemini 4 Argon (Medium)",
-            "BENCH_phase6_argon_medium": "Gemini 4 Argon (Medium)",
-            "BENCH_phase7_argon_high": "Gemini 4 Argon (High)",
-            "BENCH_tp1_gpt_oss_120b": "GPT-OSS 120B (Medium)",
-            "BENCH_tp2_claude_sonnet_55_low": "Claude Sonnet 5.5 (Low)",
-            "BENCH_tp3_claude_sonnet_55_medium": "Claude Sonnet 5.5 (Medium)",
-            "BENCH_tp4_claude_sonnet_55_high": "Claude Sonnet 5.5 (High)",
-            "BENCH_tp5_claude_opus_55_low": "Claude Opus 5.5 (Low)",
-            "BENCH_tp6_claude_opus_55_medium": "Claude Opus 5.5 (Medium)",
-            "BENCH_tp7_claude_opus_55_high": "Claude Opus 5.5 (High)",
-        }
-
-        for _, log_path in all_logs:
+        for mt, sz, log_path in normalized_logs:
             conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(log_path))))
-            cur_model = None
+            init_model = None
             if conv_id in subagent_map:
                 sm, parent_m = subagent_map[conv_id]
                 if sm == "flash":
-                    cur_model = "Gemini 3.8 Flash (Subagent)"
+                    init_model = "Gemini 3.8 Flash (Subagent)"
                 elif sm == "flash_lite":
-                    cur_model = "Gemini 3.8 Flash (Low)"
+                    init_model = "Gemini 3.8 Flash (Low)"
                 elif sm == "pro":
-                    cur_model = "Gemini 4 Argon (High)"
+                    init_model = "Gemini 4 Argon (High)"
                 else:
-                    cur_model = parent_m
+                    init_model = parent_m
 
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="ignore") as fp:
-                    for line in fp:
-                        if not line.strip():
-                            continue
-                        try:
-                            data = json.loads(line)
-                        except Exception:
-                            continue
+            events = self._get_slot_file_events(log_path, mt, sz, init_model)
+            for ev in events:
+                dt_ts = ev[0]
+                if dt_ts < start_ts:
+                    continue
+                if ev[1] == 0:
+                    _, _, is_tp, lw = ev
+                    legacy_weighted_units += lw
+                    if is_tp:
+                        tp_legacy_units += lw
+                    else:
+                        gemini_legacy_units += lw
+                        if dt_ts >= cut_30m_ts:
+                            gemini_legacy_30m += lw
+                        if dt_ts >= cut_15m_ts:
+                            gemini_legacy_15m += lw
+                else:
+                    (
+                        _, _, model_key, in_tok, cache_tok, out_tok, lw,
+                        step_base_units, step_in_cost, step_cache_cost, step_out_cost
+                    ) = ev
+                    spec = get_model_spec(model_key)
+                    legacy_weighted_units += lw
+                    if spec["pool"] == "tp":
+                        tp_legacy_units += lw
+                    else:
+                        gemini_legacy_units += lw
+                        if dt_ts >= cut_30m_ts:
+                            gemini_legacy_30m += lw
+                            gemini_steps_30m += 1
+                        if dt_ts >= cut_15m_ts:
+                            gemini_legacy_15m += lw
+                            gemini_steps_15m += 1
 
-                        t = data.get("type", "")
-                        c = str(data.get("content", ""))
-                        if t == "USER_INPUT":
-                            if "<USER_SETTINGS_CHANGE>" in c and "Model Selection" in c:
-                                m = re.search(r"Model Selection`?\s+from\s+.*?\s+to\s+([^\n`]+?)\.\s+No need", c)
-                                if m:
-                                    cur_model = m.group(1).strip()
-                            elif "BENCH_" in c:
-                                for btag, bmod in bench_tag_models.items():
-                                    if btag in c:
-                                        cur_model = bmod
-                                        break
-                        if data.get("modelName"):
-                            cur_model = str(data.get("modelName")).strip()
-                        elif data.get("model"):
-                            cur_model = str(data.get("model")).strip()
+                    step_total_cost = step_in_cost + step_cache_cost + step_out_cost
+                    total_in += in_tok
+                    total_cache += cache_tok
+                    total_out += out_tok
+                    total_in_cost += step_in_cost
+                    total_cache_cost += step_cache_cost
+                    total_out_cost += step_out_cost
 
-                        if "created_at" not in data:
-                            continue
-                        try:
-                            dt = datetime.datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
-                        except Exception:
-                            continue
+                    if spec["pool"] == "tp":
+                        tp_tokens += (in_tok + out_tok)
+                        tp_cost += step_total_cost
+                        tp_base_units += step_base_units
+                    else:
+                        gemini_tokens += (in_tok + out_tok)
+                        gemini_cost += step_total_cost
+                        gemini_base_units += step_base_units
+                        if dt_ts >= cut_30m_ts:
+                            gemini_base_30m += step_base_units
+                        if dt_ts >= cut_15m_ts:
+                            gemini_base_15m += step_base_units
 
-                        if dt < start_dt:
-                            continue
-
-                        model_key = cur_model or "Gemini 3.8 Flash (High)"
-                        spec = get_model_spec(model_key)
-
-                        # Maintain legacy content heuristic separated by pool for quota_history.json compatibility
-                        if t in ["USER_INPUT", "CODE_ACTION", "RUN_COMMAND", "GENERIC", "TOOL_RESULT"]:
-                            lw = int(estimate_tokens(c) * spec["weight"])
-                            legacy_weighted_units += lw
-                            if spec["pool"] == "tp":
-                                tp_legacy_units += lw
-                            else:
-                                gemini_legacy_units += lw
-                                if dt >= cut_30m:
-                                    gemini_legacy_30m += lw
-                                if dt >= cut_15m:
-                                    gemini_legacy_15m += lw
-                        elif t in ["PLANNER_RESPONSE", "MODEL"]:
-                            legacy_tok = estimate_tokens(c) + estimate_tokens(str(data.get("thinking", "")))
-                            lw = int(legacy_tok * spec["weight"])
-                            legacy_weighted_units += lw
-                            if spec["pool"] == "tp":
-                                tp_legacy_units += lw
-                            else:
-                                gemini_legacy_units += lw
-                                if dt >= cut_30m:
-                                    gemini_legacy_30m += lw
-                                    gemini_steps_30m += 1
-                                if dt >= cut_15m:
-                                    gemini_legacy_15m += lw
-                                    gemini_steps_15m += 1
-
-                            # Extract exact server-reported telemetry tokens
-                            if "input_tokens" in data or "output_tokens" in data:
-                                in_tok = int(data.get("input_tokens", 0) or 0)
-                                cache_tok = int(data.get("cache_read_tokens", 0) or data.get("cached_content_token_count", 0) or 0)
-                                out_tok = int(data.get("output_tokens", 0) or 0)
-                            else:
-                                in_tok = estimate_tokens(c)
-                                cache_tok = 0
-                                out_tok = legacy_tok
-
-                            step_in_cost = (in_tok / 1_000_000.0) * spec["in"]
-                            step_cache_cost = (cache_tok / 1_000_000.0) * spec["cache"]
-                            step_out_cost = (out_tok / 1_000_000.0) * spec["out"]
-                            step_total_cost = step_in_cost + step_cache_cost + step_out_cost
-
-                            # Effective cache-discounted tokens (90% discount on cached reads) & 1.0x pool base units
-                            step_eff_tokens = in_tok + out_tok + int(cache_tok * 0.1)
-                            step_base_units = int(step_eff_tokens * spec["weight"])
-
-                            total_in += in_tok
-                            total_cache += cache_tok
-                            total_out += out_tok
-                            total_in_cost += step_in_cost
-                            total_cache_cost += step_cache_cost
-                            total_out_cost += step_out_cost
-
-                            if spec["pool"] == "tp":
-                                tp_tokens += (in_tok + out_tok)
-                                tp_cost += step_total_cost
-                                tp_base_units += step_base_units
-                            else:
-                                gemini_tokens += (in_tok + out_tok)
-                                gemini_cost += step_total_cost
-                                gemini_base_units += step_base_units
-                                if dt >= cut_30m:
-                                    gemini_base_30m += step_base_units
-                                if dt >= cut_15m:
-                                    gemini_base_15m += step_base_units
-
-                            m_entry = by_model.setdefault(model_key, {
-                                "name": model_key,
-                                "pool": spec["pool"],
-                                "weight": spec["weight"],
-                                "steps": 0,
-                                "in_tokens": 0,
-                                "cache_tokens": 0,
-                                "out_tokens": 0,
-                                "base_units": 0,
-                                "cost": 0.0,
-                            })
-                            m_entry["steps"] += 1
-                            m_entry["in_tokens"] += in_tok
-                            m_entry["cache_tokens"] += cache_tok
-                            m_entry["out_tokens"] += out_tok
-                            m_entry["base_units"] += step_base_units
-                            m_entry["cost"] += step_total_cost
-            except Exception:
-                pass
+                    m_entry = by_model.get(model_key)
+                    if m_entry is None:
+                        m_entry = {
+                            "name": model_key,
+                            "pool": spec["pool"],
+                            "weight": spec["weight"],
+                            "steps": 0,
+                            "in_tokens": 0,
+                            "cache_tokens": 0,
+                            "out_tokens": 0,
+                            "base_units": 0,
+                            "cost": 0.0,
+                        }
+                        by_model[model_key] = m_entry
+                    m_entry["steps"] += 1
+                    m_entry["in_tokens"] += in_tok
+                    m_entry["cache_tokens"] += cache_tok
+                    m_entry["out_tokens"] += out_tok
+                    m_entry["base_units"] += step_base_units
+                    m_entry["cost"] += step_total_cost
 
         return {
             "in": total_in,
@@ -3410,7 +3539,7 @@ class MetricsEngine:
                 self._compute_disk_metrics()
             except Exception:
                 pass
-            time.sleep(1.0)
+            time.sleep(2.5)
 
     def _resolve_project_label(self, raw_paths, first_user_text):
         m_ws = re.search(r"The user's active workspace is at\s+([^\r\n]+)", first_user_text or "")
@@ -3470,15 +3599,24 @@ class MetricsEngine:
 
     def _read_conversation_annotation(self, conv_id: str):
         ann_path = os.path.join(os.path.dirname(DESKTOP_BRAIN), "annotations", f"{conv_id}.pbtxt")
-        if not os.path.exists(ann_path):
+        try:
+            st = os.stat(ann_path)
+        except OSError:
             return None, 0.0
+        cached = self._ann_cache.get(conv_id)
+        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            return cached[2], cached[3]
         try:
             with open(ann_path, "r", encoding="utf-8", errors="ignore") as fp:
                 txt = fp.read()
             m_title = re.search(r'title:\s*"((?:[^"\\]|\\.)*)"', txt)
             title = m_title.group(1).replace('\\"', '"').replace("\\\\", "\\").strip() if m_title else None
             m_view = re.search(r"last_user_view_time:\s*\{\s*seconds:\s*(\d+)", txt)
-            view_ts = float(m_view.group(1)) if m_view else os.path.getmtime(ann_path)
+            view_ts = float(m_view.group(1)) if m_view else st.st_mtime
+            self._ann_cache[conv_id] = (st.st_mtime, st.st_size, title, view_ts)
+            if len(self._ann_cache) > 500:
+                oldest_k = next(iter(self._ann_cache))
+                self._ann_cache.pop(oldest_k, None)
             return title, view_ts
         except Exception:
             return None, 0.0
@@ -3607,21 +3745,37 @@ class MetricsEngine:
         self._conv_parse_cache[cand_log] = (mtime, fsize, res)
         return res
 
-    def _compute_disk_metrics(self):
-        # Gather all transcript logs modified within the last 8 days
+    def _compute_disk_metrics(self, force: bool = False):
+        # Gather all transcript logs modified within the last 8 days using cached os.scandir()
+        now_ts = time.time()
         cutoff_ts = min(self.weekly_start_dt.timestamp(), self.tp_weekly_start_dt.timestamp()) - 86400
-        all_logs = []
-        for b in BRAIN_DIRS:
-            if os.path.exists(b):
-                for f in glob.glob(os.path.join(b, "*", ".system_generated", "logs", "transcript.jsonl")):
-                    try:
-                        mtime = os.path.getmtime(f)
-                        if mtime >= cutoff_ts:
-                            all_logs.append((mtime, f))
-                    except Exception:
-                        pass
+        all_archive, all_logs = self._scan_brain_logs(cutoff_ts, force=force)
 
-        all_logs.sort(key=lambda x: x[0], reverse=True)
+        ann_dir = os.path.join(os.path.dirname(DESKTOP_BRAIN), "annotations")
+        try:
+            ann_dir_mtime = os.stat(ann_dir).st_mtime
+        except OSError:
+            ann_dir_mtime = None
+
+        sig = (
+            tuple((p, mt, sz) for mt, sz, p in all_logs),
+            ann_dir_mtime,
+            self.cached_metrics.get("gemini_5h_pct"),
+            self.cached_metrics.get("gemini_weekly_pct"),
+            self.cached_metrics.get("tp_5h_pct"),
+            self.cached_metrics.get("tp_weekly_pct"),
+            self.five_h_start_dt.timestamp(),
+            self.weekly_start_dt.timestamp(),
+        )
+        if (
+            not force
+            and self._archive_hydrated
+            and sig == self._last_metrics_sig
+            and (now_ts - self._last_full_compute_ts) < 15.0
+        ):
+            self._refresh_cooldown_fields()
+            return
+
         subagent_map = self._build_subagent_map(all_logs)
 
         # Active & Recent Desktop Conversations (skip subagents and /usage or Cohort sandbox pings)
@@ -3631,22 +3785,42 @@ class MetricsEngine:
 
         # Merge recent Desktop transcript logs with recently viewed conversations from annotations/*.pbtxt
         cand_map = {}
-        for mtime, cand_log in all_logs:
-            if DESKTOP_BRAIN.lower() in cand_log.lower():
+        desktop_prefix = DESKTOP_BRAIN.lower()
+        for mtime, _, cand_log in all_logs:
+            if desktop_prefix in cand_log.lower():
                 cand_map[os.path.normcase(cand_log)] = (mtime, cand_log)
 
-        ann_dir = os.path.join(os.path.dirname(DESKTOP_BRAIN), "annotations")
-        if os.path.exists(ann_dir):
-            try:
-                ann_files = sorted(glob.glob(os.path.join(ann_dir, "*.pbtxt")), key=os.path.getmtime, reverse=True)[:16]
-                for af in ann_files:
-                    cid = os.path.splitext(os.path.basename(af))[0]
-                    tlog = os.path.join(DESKTOP_BRAIN, cid, ".system_generated", "logs", "transcript.jsonl")
-                    norm_t = os.path.normcase(tlog)
-                    if norm_t not in cand_map and os.path.exists(tlog):
+        if ann_dir_mtime is not None:
+            if (
+                force
+                or ann_dir_mtime != self._cached_ann_dir_mtime
+                or (now_ts - self._last_ann_scan_ts) >= 15.0
+            ):
+                try:
+                    ann_entries = []
+                    with os.scandir(ann_dir) as it:
+                        for entry in it:
+                            if entry.name.endswith(".pbtxt") and entry.is_file(follow_symlinks=False):
+                                try:
+                                    amt = entry.stat().st_mtime
+                                    cid = entry.name[:-6]
+                                    tlog = os.path.join(DESKTOP_BRAIN, cid, ".system_generated", "logs", "transcript.jsonl")
+                                    ann_entries.append((amt, cid, tlog))
+                                except OSError:
+                                    pass
+                    ann_entries.sort(key=lambda x: x[0], reverse=True)
+                    self._cached_ann_top = ann_entries[:16]
+                    self._cached_ann_dir_mtime = ann_dir_mtime
+                    self._last_ann_scan_ts = now_ts
+                except Exception:
+                    pass
+            for _, cid, tlog in self._cached_ann_top:
+                norm_t = os.path.normcase(tlog)
+                if norm_t not in cand_map:
+                    try:
                         cand_map[norm_t] = (os.path.getmtime(tlog), tlog)
-            except Exception:
-                pass
+                    except OSError:
+                        pass
 
         desktop_cands = sorted(cand_map.values(), key=lambda x: x[0], reverse=True)
 
@@ -3782,12 +3956,14 @@ class MetricsEngine:
 
         # 3. Record empirical calibration samples, update incremental archive cache & build model rows
         self._record_calibration_samples(w5, wWeek, w5_tp, wWeek_tp)
-        self._update_step_cache_tick()
+        self._update_step_cache_tick(all_archive=all_archive, recent_logs=all_logs, force=force)
         self.cached_metrics["models_5h"] = self._build_model_rows(by_model_5h, active_model_name)
         self.cached_metrics["models_weekly"] = self._build_model_rows(by_model_w, active_model_name)
         self._update_pool_valuations()
         self._compute_pace_windows(w5, wWeek)
         self._recompute_minimal_metrics()
+        self._last_metrics_sig = sig
+        self._last_full_compute_ts = now_ts
 
     def _parse_transcript_bins(self, log_path: str, mtime: float, fsize: int, subagent_map: dict):
         conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(log_path))))
@@ -3936,27 +4112,48 @@ class MetricsEngine:
     def _get_cached_subagent_map(self, all_archive_logs):
         smap = {}
         with self._step_cache_lock:
-            for _, p in all_archive_logs:
+            for item in all_archive_logs:
+                p = item[-1]
                 entry = self._step_cache.get(os.path.normcase(p))
                 if entry:
                     for cid, sm, pm in entry.get("spawns") or []:
                         smap[cid] = (sm, pm)
         return smap
 
-    def _update_step_cache_tick(self):
-        all_archive = []
-        for b in BRAIN_DIRS:
-            if os.path.exists(b):
-                for f in glob.glob(os.path.join(b, "*", ".system_generated", "logs", "transcript.jsonl")):
-                    try:
-                        st = os.stat(f)
-                        all_archive.append((st.st_mtime, st.st_size, f))
-                    except Exception:
-                        pass
-        all_archive.sort(key=lambda x: x[0], reverse=True)
+    def _update_step_cache_tick(self, all_archive=None, recent_logs=None, force: bool = False):
+        now_ts = time.time()
+        if all_archive is None:
+            all_archive, recent_logs = self._scan_brain_logs(now_ts - 8 * 86400, force=force)
         self._archive_total_files = len(all_archive)
 
-        now_ts = time.time()
+        if (
+            self._archive_hydrated
+            and not force
+            and recent_logs is not None
+            and (now_ts - self._last_step_cache_tick_ts) < 60.0
+        ):
+            to_parse = []
+            with self._step_cache_lock:
+                for mt, sz, p in recent_logs:
+                    cur = self._step_cache.get(os.path.normcase(p))
+                    if not cur or cur.get("mtime") != mt or cur.get("size") != sz:
+                        to_parse.append((mt, sz, p))
+            if not to_parse:
+                return
+            smap = self._get_cached_subagent_map(all_archive)
+            new_entries = {}
+            for mt, sz, p in to_parse:
+                parsed_entry = self._parse_transcript_bins(p, mt, sz, smap)
+                new_entries[os.path.normcase(p)] = parsed_entry
+                for cid, sm, pm in parsed_entry.get("spawns") or []:
+                    smap[cid] = (sm, pm)
+            with self._step_cache_lock:
+                self._step_cache.update(new_entries)
+            if len(to_parse) >= 12:
+                self.save_step_cache()
+            return
+
+        self._last_step_cache_tick_ts = now_ts
         recent_cut = now_ts - 8 * 86400
         to_parse = []
         old_pending = []
@@ -3974,10 +4171,10 @@ class MetricsEngine:
                 else:
                     old_pending.append((mt, sz, p))
 
-        # Hydrate recent changed files plus up to 35 uncached historical logs per 1s tick
+        # Hydrate recent changed files plus up to 35 uncached historical logs per full tick
         batch = to_parse + old_pending[:35]
         if batch:
-            smap = self._get_cached_subagent_map([(mt, p) for mt, _, p in all_archive])
+            smap = self._get_cached_subagent_map(all_archive)
             new_entries = {}
             for mt, sz, p in batch:
                 parsed_entry = self._parse_transcript_bins(p, mt, sz, smap)
@@ -4608,14 +4805,19 @@ class MetricsEngine:
         }
         self.cached_metrics["pace_5h"] = pace_payload
 
-        try:
-            os.makedirs(os.path.dirname(QUOTA_PACE_FILE), exist_ok=True)
-            tmp_file = QUOTA_PACE_FILE + ".tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(pace_payload, f, indent=2)
-            os.replace(tmp_file, QUOTA_PACE_FILE)
-        except Exception:
-            pass
+        now_write_ts = time.time()
+        pace_sig = (headline, int(rem_pct), any_warning, any_critical, self.cached_metrics.get("active_model"))
+        if pace_sig != self._last_pace_sig or (now_write_ts - self._last_pace_write_ts) >= 30.0:
+            try:
+                os.makedirs(os.path.dirname(QUOTA_PACE_FILE), exist_ok=True)
+                tmp_file = QUOTA_PACE_FILE + ".tmp"
+                with open(tmp_file, "w", encoding="utf-8") as f:
+                    json.dump(pace_payload, f, indent=2)
+                os.replace(tmp_file, QUOTA_PACE_FILE)
+                self._last_pace_sig = pace_sig
+                self._last_pace_write_ts = now_write_ts
+            except Exception:
+                pass
 
 
 
@@ -4753,8 +4955,14 @@ class Api:
 
     def force_sync(self):
         self._engine._conv_parse_cache.clear()
+        self._engine._slot_file_cache.clear()
+        self._engine._spawns_cache.clear()
+        self._engine._ann_cache.clear()
+        self._engine._last_full_scan_ts = 0.0
+        self._engine._last_ann_scan_ts = 0.0
+        self._engine._last_metrics_sig = None
         self._engine.query_official_usage()
-        self._engine._compute_disk_metrics()
+        self._engine._compute_disk_metrics(force=True)
         return self._engine.cached_metrics
 
     def move_by(self, dx, dy):
